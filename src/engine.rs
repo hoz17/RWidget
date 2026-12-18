@@ -23,6 +23,23 @@ pub struct Value {
     average: VecDeque<f64>,
 }
 impl Value {
+    fn smooth(&mut self, raw: f64, avg: usize) -> f64 {
+        if avg <= 1 {
+            return raw;
+        }
+        self.average.push_back(raw);
+        while self.average.len() > avg {
+            self.average.pop_front();
+        }
+        self.average.iter().sum::<f64>() / self.average.len() as f64
+    }
+    fn remember(&mut self) {
+        if self.history.len() >= 1024 {
+            self.history.pop_front();
+        }
+        self.history.push_back(self.raw);
+    }
+
     pub fn ratio(&self, v: f64) -> f64 {
         if self.max <= self.min {
             0.
@@ -57,7 +74,108 @@ impl Value {
     }
 }
 
+// Resolve the common numeric measures once. Options with live [section]
+// references or side effects continue to use the full evaluator below.
+enum Source {
+    Formula(expr::Program),
+    Band(usize),
+}
+struct Numeric {
+    id: String,
+    source: Source,
+    average: usize,
+    divider: i32,
+}
+impl Numeric {
+    fn compile(s: &Section, k: &str) -> Option<Self> {
+        if s.values.iter().any(|(key, v)| {
+            v.contains('[')
+                || !matches!(
+                    key.as_str(),
+                    "measure"
+                        | "plugin"
+                        | "formula"
+                        | "averagesize"
+                        | "updatedivider"
+                        | "parent"
+                        | "type"
+                        | "bandidx"
+                        | "channel"
+                        | "group"
+                        | "dynamicvariables"
+                )
+        }) {
+            return None;
+        }
+        let source = match k {
+            "calc" => Source::Formula(expr::Program::compile(s.get("formula"))?),
+            "audiolevel" if s.get("type").eq_ignore_ascii_case("band") => {
+                Source::Band(s.number("bandidx", 0.) as usize)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            id: s.name.to_lowercase(),
+            source,
+            average: s.number("averagesize", 1.).clamp(1., 1024.) as usize,
+            divider: s.number("updatedivider", 1.) as i32,
+        })
+    }
+}
+#[derive(Default)]
+struct Plan {
+    measures: Vec<(usize, Option<Numeric>)>,
+    sample_stats: bool,
+    history: bool,
+    clock_text: bool,
+}
+impl Plan {
+    fn build(cfg: &Config) -> Self {
+        let mut plan = Self {
+            clock_text: true,
+            ..Self::default()
+        };
+        for (index, section) in cfg.sections.iter().enumerate() {
+            if section.get("measure").is_empty() && section.get("meter").is_empty() {
+                continue;
+            }
+            let s = section.resolved(&cfg.vars);
+            let meter = s.get("meter").to_ascii_lowercase();
+            // Time values change every second even when only %H or %M is visible.
+            // Skip presentation only for skins that depend on the formatted text.
+            if !meter.is_empty() {
+                plan.clock_text &= matches!(meter.as_str(), "string" | "image")
+                    && !s.values.values().any(|v| v.contains('['));
+            }
+            plan.history |= matches!(meter.as_str(), "line" | "histogram") || meter.contains('[');
+            if !section.get("measure").is_empty() {
+                let k = kind(&s);
+                plan.clock_text &= k == "time";
+                plan.sample_stats |= matches!(
+                    k.as_str(),
+                    "cpu"
+                        | "uptime"
+                        | "time"
+                        | "physicalmemory"
+                        | "virtualmemory"
+                        | "swapmemory"
+                        | "memory"
+                        | "power"
+                        | "process"
+                        | "netin"
+                        | "netout"
+                        | "nettotal"
+                ) || k.contains('[');
+                plan.measures.push((index, Numeric::compile(&s, &k)));
+            }
+        }
+        plan
+    }
+}
+
 pub struct Engine {
+    pub revision: u64,
+    plan: Option<Plan>,
     pub cfg: Config,
     stats: Stats,
     pub data: HashMap<String, Value>,
@@ -286,7 +404,8 @@ impl Engine {
         } else {
             cfg.global().number("update", 1000.)
         };
-        let interval = (ms >= 0.).then_some(ms.clamp(16., 1_000_000.) as u32);
+        let interval =
+            (ms >= 0.).then_some(ms.clamp(crate::frame::FAST_MS as f32, 1_000_000.) as u32);
         // Only the static Flat Blue visualizer has no other changing content.
         // Wait for its rolling averages to drain before skipping identical frames.
         let settle_frames = (is_factory
@@ -304,6 +423,8 @@ impl Engine {
                 .clamp(1, 1024)
         });
         let mut e = Self {
+            revision: 0,
+            plan: None,
             cfg,
             quiet_frames: 0,
             settle_frames,
@@ -328,10 +449,13 @@ impl Engine {
         self.data.get(&name.to_lowercase())
     }
     fn calc(&self, s: &str) -> Option<f64> {
-        expr::eval(s, |name| match name {
+        expr::eval(s, |name| self.lookup(name))
+    }
+    fn lookup(&self, name: &str) -> Option<f64> {
+        match name {
             "counter" => Some(self.tick as f64),
             _ => self.data.get(name).map(|v| v.raw),
-        })
+        }
     }
     pub fn refs(&self, source: &str) -> String {
         if !source.contains('[') {
@@ -578,7 +702,7 @@ impl Engine {
             a.pause()
         }
     }
-    /// Returns false when the screen still shows the last silent frame.
+    /// False means the previously drawn surface is still current.
     pub fn update(&mut self) -> bool {
         if let Some(audio) = &mut self.spectrum {
             audio.update();
@@ -615,14 +739,45 @@ impl Engine {
                 }
             }
         }
-        if self.spectrum.is_none() || self.tick.is_multiple_of(60) {
+        let mut redraw = self.plan.is_none();
+        if redraw {
+            self.plan = Some(Plan::build(&self.cfg));
+        }
+        let plan = self.plan.as_ref().unwrap();
+        redraw |= !plan.clock_text;
+        if plan.sample_stats && (self.spectrum.is_none() || self.tick.is_multiple_of(60)) {
             self.stats.sample(self.network);
         }
         let mut actions = Vec::new();
-        for section in &self.cfg.sections {
-            if section.get("measure").is_empty() {
+        for (index, compiled) in &plan.measures {
+            if let Some(m) = compiled {
+                if self.tick > 0
+                    && (m.divider < 0 || !self.tick.is_multiple_of(m.divider.max(1) as u64))
+                {
+                    continue;
+                }
+                let raw = match &m.source {
+                    Source::Formula(p) => p.run(|name| self.lookup(name)).unwrap_or(0.),
+                    Source::Band(i) => self
+                        .spectrum
+                        .as_ref()
+                        .map_or(0., |a| a.spectrum.band(*i) as f64),
+                };
+                let val = if let Some(v) = self.data.get_mut(&m.id) {
+                    v
+                } else {
+                    self.data.entry(m.id.clone()).or_default()
+                };
+                val.raw = val.smooth(raw, m.average);
+                val.min = 0.;
+                val.max = 1.;
+                val.text = None;
+                if plan.history {
+                    val.remember();
+                }
                 continue;
             }
+            let section = &self.cfg.sections[*index];
             let s = self.resolve(section);
             let id = s.name.to_lowercase();
             let divider = s.number("updatedivider", 1.) as i32;
@@ -667,13 +822,7 @@ impl Engine {
             };
             let val = self.data.get_mut(&id).unwrap();
             let avg = s.number("averagesize", 1.).clamp(1., 1024.) as usize;
-            if avg > 1 {
-                val.average.push_back(raw);
-                while val.average.len() > avg {
-                    val.average.pop_front();
-                }
-                raw = val.average.iter().sum::<f64>() / val.average.len() as f64;
-            }
+            raw = val.smooth(raw, avg);
             if !s.get("substitute").is_empty() {
                 text = Some(substitute(
                     text.unwrap_or_else(|| raw.to_string()),
@@ -732,11 +881,11 @@ impl Engine {
             val.raw = raw;
             val.min = min;
             val.max = max;
+            redraw |= text.is_none() || val.text != text;
             val.text = text;
-            if val.history.len() >= 1024 {
-                val.history.pop_front();
+            if plan.history {
+                val.remember();
             }
-            val.history.push_back(raw);
             if let Some((yes, on, off)) = condition {
                 if val.condition.replace(yes) != Some(yes) || s.yes("ifconditionmode") {
                     actions.push(s.get(if yes { on } else { off }).to_string())
@@ -747,7 +896,7 @@ impl Engine {
         for action in actions {
             self.action(&action);
         }
-        true
+        redraw || self.plan.is_none()
     }
 
     /// Only local state changes are allowed. No shell, file writing or plugin dispatch.
@@ -765,6 +914,23 @@ impl Engine {
             if cmd == "refresh" {
                 refresh = true;
                 continue;
+            }
+            if matches!(
+                cmd.trim_end_matches("group"),
+                "setvariable"
+                    | "setoption"
+                    | "movemeter"
+                    | "showmeter"
+                    | "hidemeter"
+                    | "togglemeter"
+                    | "enablemeasure"
+                    | "disablemeasure"
+                    | "togglemeasure"
+                    | "pausemeasure"
+                    | "unpausemeasure"
+            ) {
+                self.revision = self.revision.wrapping_add(1);
+                self.plan = None;
             }
             if cmd == "setvariable" && !target.is_empty() {
                 self.cfg.vars.insert(target, get(2).into());

@@ -1,4 +1,4 @@
-RWidget 0.2 · Rust + Win32
+RWidget 0.3 · Rust + Win32
 
 Kéo widget để di chuyển. Nhấp phải để quản lý. Bấm vào vòng tròn ở khay hệ thống để hiện lại widget hoặc tắt xuyên chuột.
 

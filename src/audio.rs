@@ -242,6 +242,7 @@ pub struct Spectrum {
     index: usize,
     window: Vec<f32>,
     bins: Vec<(f32, f32)>,
+    roots: Vec<(f32, f32)>,
     bands: Vec<f32>,
     low: f32,
     high: f32,
@@ -258,7 +259,19 @@ impl Spectrum {
         let window = (0..n)
             .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
             .collect();
+        // Store one table per FFT stage, in butterfly order. The table is
+        // shared by every block of that size and reused for the whole stream.
+        let mut roots = Vec::with_capacity(n - 1);
+        let mut half = 1;
+        while half < n {
+            for i in 0..half {
+                let (sin, cos) = (-std::f32::consts::PI * i as f32 / half as f32).sin_cos();
+                roots.push((cos, sin));
+            }
+            half *= 2;
+        }
         Self {
+            roots,
             samples: vec![0.; n],
             index: 0,
             window,
@@ -275,7 +288,7 @@ impl Spectrum {
     }
     fn push(&mut self, x: f32) {
         self.samples[self.index] = if x.is_finite() { x } else { 0. };
-        self.index = (self.index + 1) % self.samples.len();
+        self.index = (self.index + 1) & (self.samples.len() - 1);
     }
     fn silence(&mut self, ms: f32) {
         let fade = (-ms * 3. / self.decay).exp();
@@ -296,7 +309,7 @@ impl Spectrum {
         self.peak = 0.;
         self.rms = 0.;
         for i in 0..n {
-            let x = self.samples[(i + self.index) % n];
+            let x = self.samples[(i + self.index) & (n - 1)];
             self.peak = self.peak.max(x.abs());
             self.rms += x * x;
             self.bins[i.reverse_bits() >> shift] = (x * self.window[i], 0.);
@@ -304,15 +317,13 @@ impl Spectrum {
         self.rms = (self.rms / n as f32).sqrt();
         let mut len = 2;
         while len <= n {
-            let (sin, cos) = (-std::f32::consts::TAU / len as f32).sin_cos();
+            let roots = &self.roots[len / 2 - 1..len - 1];
             for chunk in self.bins.chunks_exact_mut(len) {
-                let (mut re, mut im) = (1., 0.);
                 let (a, b) = chunk.split_at_mut(len / 2);
-                for (p, q) in a.iter_mut().zip(b) {
+                for ((p, q), &(re, im)) in a.iter_mut().zip(b).zip(roots) {
                     let (r, t) = (re * q.0 - im * q.1, im * q.0 + re * q.1);
                     *q = (p.0 - r, p.1 - t);
                     *p = (p.0 + r, p.1 + t);
-                    (re, im) = (re * cos - im * sin, re * sin + im * cos);
                 }
             }
             len *= 2
@@ -321,6 +332,8 @@ impl Spectrum {
         let ratio = (self.high / self.low)
             .max(1.)
             .powf(1. / self.bands.len() as f32);
+        let attack = 1. - (-3. * ms / self.attack).exp();
+        let decay = 1. - (-3. * ms / self.decay).exp();
         let mut lo = self.low;
         for v in &mut self.bands {
             let hi = lo * ratio;
@@ -332,18 +345,16 @@ impl Spectrum {
                 .fold(0., f32::max);
             let db = 20. * (power.sqrt() * 4. / n as f32).max(1e-9).log10();
             let target = ((db + self.sensitivity + 36.) / (self.sensitivity + 20.)).clamp(0., 1.);
-            let tau = if target > *v { self.attack } else { self.decay };
-            *v += (target - *v) * (1. - (-3. * ms / tau).exp());
+            *v += (target - *v) * if target > *v { attack } else { decay };
             lo = hi;
         }
     }
+    pub fn band(&self, index: usize) -> f32 {
+        self.bands.get(index).copied().unwrap_or(0.)
+    }
     pub fn read(&self, s: &Section) -> f64 {
         (match s.get("type").to_ascii_lowercase().as_str() {
-            "band" => self
-                .bands
-                .get(s.number("bandidx", 0.) as usize)
-                .copied()
-                .unwrap_or(0.),
+            "band" => self.band(s.number("bandidx", 0.) as usize),
             "peak" => self.peak,
             _ => self.rms,
         }) as f64

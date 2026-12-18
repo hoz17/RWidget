@@ -249,6 +249,7 @@ impl Drop for Text {
 pub struct Canvas {
     dc: HDC,
     bitmap: HBITMAP,
+    bits: *mut u32,
     old: HGDIOBJ,
     image: *mut GpBitmap,
     g: *mut GpGraphics,
@@ -288,6 +289,7 @@ impl Canvas {
             let mut c = Self {
                 dc: CreateCompatibleDC(null_mut()),
                 bitmap: null_mut(),
+                bits: null_mut(),
                 old: null_mut(),
                 image: null_mut(),
                 g: null_mut(),
@@ -308,6 +310,7 @@ impl Canvas {
             if c.dc.is_null() || c.bitmap.is_null() || bits.is_null() {
                 return Err("Không tạo được bitmap".into());
             }
+            c.bits = bits.cast();
             c.old = SelectObject(c.dc, c.bitmap);
             const PARGB: i32 = 0x000E200B;
             if GdipCreateBitmapFromScan0(width, height, width * 4, PARGB, bits.cast(), &mut c.image)
@@ -321,6 +324,16 @@ impl Canvas {
             GdipSetTextRenderingHint(c.g, TextRenderingHintAntiAliasGridFit);
             GdipSetInterpolationMode(c.g, InterpolationModeHighQualityBicubic);
             Result::Ok(c)
+        }
+    }
+    /// Synchronize pending draws before writing the top-down PARGB surface.
+    pub fn pixels(&mut self) -> &mut [u32] {
+        // SAFETY: the DIB owns width * height aligned 32-bit pixels with no
+        // row padding. Its lifetime and exclusive access are tied to Canvas.
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, self.width as usize * self.height as usize)
         }
     }
     pub fn clear(&self, scale: f32) {

@@ -106,16 +106,20 @@ impl Widget {
         item.apply();
         Ok(item)
     }
+    fn animated(&self) -> bool {
+        !self.paused && !self.hidden && self.engine.interval == Some(crate::frame::FAST_MS)
+    }
     fn apply(&mut self) {
         if self.paused || self.hidden {
             self.engine.suspend()
         }
         self.window.settings(self.pos.z, self.pos.through);
-        self.window.timer(if self.paused || self.hidden {
-            None
-        } else {
-            self.engine.interval
-        });
+        self.window
+            .timer(if self.paused || self.hidden || self.animated() {
+                None
+            } else {
+                self.engine.interval
+            });
     }
     fn place(&mut self, snap: bool) {
         let (w, h) = (self.renderer.surface.width, self.renderer.surface.height);
@@ -425,6 +429,7 @@ impl Commands {
 }
 
 struct App {
+    frames: crate::frame::Clock,
     widgets: Vec<Widget>,
     lib: Library,
     tray: Tray,
@@ -1054,7 +1059,7 @@ impl App {
         self.preferences(None)?;
         let start = Instant::now();
         while start.elapsed().as_secs() < 4 && !self.quit {
-            if !pump() {
+            if !self.pump() {
                 break;
             }
             while let Some(ev) = shell::next_event() {
@@ -1125,7 +1130,7 @@ impl App {
             && self.widgets[0].engine.tick < 2
             && begin.elapsed().as_secs() < 5
         {
-            if !pump() {
+            if !self.pump() {
                 break;
             }
             while let Some(ev) = shell::next_event() {
@@ -1138,16 +1143,33 @@ impl App {
         self.save(0)?;
         Ok(())
     }
-}
-fn pump() -> bool {
-    unsafe {
-        let mut msg = std::mem::zeroed();
-        if GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) <= 0 {
-            return false;
+    fn pump(&mut self) -> bool {
+        let animated = self.widgets.iter().any(Widget::animated);
+        if animated {
+            if self.frames.wait() {
+                for w in self.widgets.iter().filter(|w| w.animated()) {
+                    shell::enqueue(Event::Input(w.window.0, WM_TIMER, 0, 0));
+                }
+            }
+        } else {
+            self.frames.reset();
         }
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-        true
+        unsafe {
+            let mut msg = std::mem::zeroed();
+            if animated {
+                if PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    return true;
+                }
+                if msg.message == WM_QUIT {
+                    return false;
+                }
+            } else if GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) <= 0 {
+                return false;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            true
+        }
     }
 }
 pub fn run(paths: Vec<PathBuf>, smoke: bool) -> Result<(), String> {
@@ -1177,6 +1199,7 @@ pub fn run(paths: Vec<PathBuf>, smoke: bool) -> Result<(), String> {
         return Err("Không tạo được biểu tượng khay hệ thống".into());
     }
     let mut app = App {
+        frames: crate::frame::Clock::new(),
         host,
         lib,
         tray,
@@ -1210,7 +1233,7 @@ pub fn run(paths: Vec<PathBuf>, smoke: bool) -> Result<(), String> {
     if app.widgets.is_empty() {
         app.menu(None)?
     }
-    while !app.quit && pump() {
+    while !app.quit && app.pump() {
         while let Some(ev) = shell::next_event() {
             if let Err(e) = app.event(ev) {
                 shell::alert(app.host.0, &e)

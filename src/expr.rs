@@ -1,19 +1,82 @@
-//! Small, bounded expression evaluator for Calc and numeric meter options.
+//! Bounded stack program. Stable Calc expressions are parsed once at load time.
+enum Op {
+    Number(f64),
+    Name(Box<str>),
+    Unary(fn(f64) -> f64),
+    Binary(fn(f64, f64) -> f64),
+    Ternary(fn(f64, f64, f64) -> f64),
+}
+
+pub struct Program(Box<[Op]>);
+const MAX_DEPTH: u8 = 48;
+
+impl Program {
+    pub fn compile(s: &str) -> Option<Self> {
+        if s.is_empty() || s.len() > 4096 {
+            return None;
+        }
+        let mut p = Parser {
+            rest: s,
+            ops: Vec::new(),
+        };
+        p.expr(0, 0)?;
+        p.rest
+            .trim()
+            .is_empty()
+            .then(|| Self(p.ops.into_boxed_slice()))
+    }
+
+    pub fn run(&self, lookup: impl Fn(&str) -> Option<f64>) -> Option<f64> {
+        // At most two pending operands per level (a ternary or a 3-argument call).
+        let mut stack = [0.; 2 * MAX_DEPTH as usize + 1];
+        let mut n = 0;
+        for op in &self.0 {
+            let v = match op {
+                Op::Number(x) => *x,
+                Op::Name(key) => lookup(key)?,
+                Op::Unary(f) => {
+                    n -= 1;
+                    f(stack[n])
+                }
+                Op::Binary(f) => {
+                    n -= 2;
+                    f(stack[n], stack[n + 1])
+                }
+                Op::Ternary(f) => {
+                    n -= 3;
+                    f(stack[n], stack[n + 1], stack[n + 2])
+                }
+            };
+            stack[n] = v;
+            n += 1;
+        }
+        debug_assert_eq!(n, 1);
+        stack[0].is_finite().then_some(stack[0])
+    }
+}
 pub fn eval(s: &str, lookup: impl Fn(&str) -> Option<f64>) -> Option<f64> {
-    if s.len() > 4096 {
+    if s.is_empty() {
         return None;
     }
-    let mut p = Parser {
-        rest: s,
-        lookup: &lookup,
-    };
-    let v = p.expr(0, 0)?;
-    (v.is_finite() && p.rest.trim().is_empty()).then_some(v)
+    if let Ok(value) = s.parse::<f64>() {
+        if value.is_finite() {
+            return Some(value);
+        }
+    }
+    Program::compile(s)?.run(lookup)
+}
+
+fn truth(v: bool) -> f64 {
+    u8::from(v) as f64
+}
+fn round(x: f64, places: f64) -> f64 {
+    let f = 10f64.powf(places.clamp(-12., 12.));
+    (x * f).round() / f
 }
 
 struct Parser<'a> {
     rest: &'a str,
-    lookup: &'a dyn Fn(&str) -> Option<f64>,
+    ops: Vec<Op>,
 }
 impl Parser<'_> {
     fn take(&mut self, s: &str) -> bool {
@@ -25,20 +88,23 @@ impl Parser<'_> {
             false
         }
     }
-    fn expr(&mut self, min: u8, depth: u8) -> Option<f64> {
-        if depth > 48 {
+    fn expr(&mut self, min: u8, depth: u8) -> Option<()> {
+        use Op::*;
+        if depth > MAX_DEPTH {
             return None;
         }
         let d = depth + 1;
-        let mut a = if self.take("(") {
-            let x = self.expr(0, d)?;
-            self.take(")").then_some(x)?
+        if self.take("(") {
+            self.expr(0, d)?;
+            self.take(")").then_some(())?;
         } else if self.take("-") {
-            -self.expr(8, d)?
+            self.expr(8, d)?;
+            self.ops.push(Unary(|x| -x));
         } else if self.take("+") {
-            self.expr(8, d)?
+            self.expr(8, d)?;
         } else if self.take("!") {
-            (self.expr(8, d)? == 0.) as u8 as f64
+            self.expr(8, d)?;
+            self.ops.push(Unary(|x| truth(x == 0.)));
         } else if self
             .rest
             .starts_with(|c: char| c.is_ascii_digit() || c == '.')
@@ -47,9 +113,8 @@ impl Parser<'_> {
                 .rest
                 .find(|c: char| !c.is_ascii_digit() && c != '.')
                 .unwrap_or(self.rest.len());
-            let v = self.rest[..n].parse().ok()?;
+            self.ops.push(Number(self.rest[..n].parse().ok()?));
             self.rest = &self.rest[n..];
-            v
         } else {
             let n = self
                 .rest
@@ -60,65 +125,53 @@ impl Parser<'_> {
             }
             let id = self.rest[..n].to_lowercase();
             self.rest = &self.rest[n..];
-            if self.take("(") {
-                let x = self.expr(0, d)?;
-                let y = if self.take(",") {
-                    Some(self.expr(0, d)?)
-                } else {
-                    None
-                };
-                let z = if self.take(",") {
-                    Some(self.expr(0, d)?)
-                } else {
-                    None
-                };
+            let op = if self.take("(") {
+                self.expr(0, d)?;
+                let mut arity = 1;
+                while arity < 3 && self.take(",") {
+                    self.expr(0, d)?;
+                    arity += 1;
+                }
                 if !self.take(")") {
                     return None;
                 }
-                match id.as_str() {
-                    "sin" => x.sin(),
-                    "cos" => x.cos(),
-                    "tan" => x.tan(),
-                    "asin" => x.asin(),
-                    "acos" => x.acos(),
-                    "atan" => x.atan(),
-                    "atan2" => x.atan2(y?),
-                    "abs" => x.abs(),
-                    "sqrt" => x.sqrt(),
-                    "exp" => x.exp(),
-                    "log" => x.log10(),
-                    "ln" => x.ln(),
-                    "floor" => x.floor(),
-                    "ceil" => x.ceil(),
-                    "trunc" => x.trunc(),
-                    "frac" => x.fract(),
-                    "sgn" => {
-                        if x == 0. {
-                            0.
-                        } else {
-                            x.signum()
-                        }
-                    }
-                    "round" => {
-                        let f = 10f64.powf(y.unwrap_or(0.).clamp(-12., 12.));
-                        (x * f).round() / f
-                    }
-                    "min" => x.min(y?),
-                    "max" => x.max(y?),
-                    "clamp" => x.max(y?).min(z?),
-                    "pow" => x.powf(y?),
-                    "rad" => x.to_radians(),
-                    "deg" => x.to_degrees(),
+                match (id.as_str(), arity) {
+                    ("sin", 1) => Unary(f64::sin),
+                    ("cos", 1) => Unary(f64::cos),
+                    ("tan", 1) => Unary(f64::tan),
+                    ("asin", 1) => Unary(f64::asin),
+                    ("acos", 1) => Unary(f64::acos),
+                    ("atan", 1) => Unary(f64::atan),
+                    ("atan2", 2) => Binary(f64::atan2),
+                    ("abs", 1) => Unary(f64::abs),
+                    ("sqrt", 1) => Unary(f64::sqrt),
+                    ("exp", 1) => Unary(f64::exp),
+                    ("log", 1) => Unary(f64::log10),
+                    ("ln", 1) => Unary(f64::ln),
+                    ("floor", 1) => Unary(f64::floor),
+                    ("ceil", 1) => Unary(f64::ceil),
+                    ("trunc", 1) => Unary(f64::trunc),
+                    ("frac", 1) => Unary(f64::fract),
+                    ("sgn", 1) => Unary(|x| if x == 0. { 0. } else { x.signum() }),
+                    ("round", 1) => Unary(f64::round),
+                    ("round", 2) => Binary(round),
+                    ("min", 2) => Binary(f64::min),
+                    ("max", 2) => Binary(f64::max),
+                    ("clamp", 3) => Ternary(|x, y, z| x.max(y).min(z)),
+                    ("pow", 2) => Binary(f64::powf),
+                    ("rad", 1) => Unary(f64::to_radians),
+                    ("deg", 1) => Unary(f64::to_degrees),
                     _ => return None,
                 }
             } else {
                 match id.as_str() {
-                    "pi" => std::f64::consts::PI,
-                    "e" => std::f64::consts::E,
-                    _ => (self.lookup)(&id)?,
+                    "pi" => Number(std::f64::consts::PI),
+                    "e" => Number(std::f64::consts::E),
+                    _ => Name(id.into_boxed_str()),
                 }
-            }
-        };
+            };
+            self.ops.push(op);
+        }
         loop {
             self.rest = self.rest.trim_start();
             let Some((op, bp)) = [
@@ -149,38 +202,33 @@ impl Parser<'_> {
                 break;
             }
             self.rest = &self.rest[op.len()..];
-            let b = self.expr(if bp == 7 { bp } else { bp + 1 }, d)?;
-            a = match op {
-                "+" => a + b,
-                "-" => a - b,
-                "*" => a * b,
-                "/" => a / b,
-                "%" => a % b,
-                "**" | "^" => a.powf(b),
-                _ => {
-                    (match op {
-                        "=" | "==" => a == b,
-                        "<>" | "!=" => a != b,
-                        "<" => a < b,
-                        ">" => a > b,
-                        "<=" => a <= b,
-                        ">=" => a >= b,
-                        "&&" => a != 0. && b != 0.,
-                        "||" => a != 0. || b != 0.,
-                        _ => return None,
-                    }) as u8 as f64
-                }
-            };
+            self.expr(if bp == 7 { bp } else { bp + 1 }, d)?;
+            self.ops.push(Binary(match op {
+                "+" => |a, b| a + b,
+                "-" => |a, b| a - b,
+                "*" => |a, b| a * b,
+                "/" => |a, b| a / b,
+                "%" => |a, b| a % b,
+                "**" | "^" => f64::powf,
+                "=" | "==" => |a, b| truth(a == b),
+                "<>" | "!=" => |a, b| truth(a != b),
+                "<" => |a, b| truth(a < b),
+                ">" => |a, b| truth(a > b),
+                "<=" => |a, b| truth(a <= b),
+                ">=" => |a, b| truth(a >= b),
+                "&&" => |a, b| truth(a != 0. && b != 0.),
+                "||" => |a, b| truth(a != 0. || b != 0.),
+                _ => return None,
+            }));
         }
         if min == 0 && self.take("?") {
-            let yes = self.expr(0, d)?;
-            if !self.take(":") {
-                return None;
-            }
-            let no = self.expr(0, d)?;
-            a = if a != 0. { yes } else { no };
+            self.expr(0, d)?;
+            self.take(":").then_some(())?;
+            self.expr(0, d)?;
+            self.ops
+                .push(Ternary(|a, yes, no| if a != 0. { yes } else { no }));
         }
-        Some(a)
+        Some(())
     }
 }
 
@@ -198,6 +246,18 @@ pub fn num(s: &str, default: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compiled_expressions_reuse_live_inputs() {
+        let p = Program::compile("ClAmp((A+b)*2, 0, 9) + (counter%2 ? 1 : -1)").unwrap();
+        let run = |tick| p.run(|k| Some(if k == "counter" { tick } else { tick + 1. }));
+        assert_eq!(run(0.), Some(3.));
+        assert_eq!(run(1.), Some(9.));
+        assert_eq!(run(2.), Some(8.));
+        assert!(p.run(|_| None).is_none());
+        assert!(Program::compile("pow(4)").is_none());
+        assert!(Program::compile("floor(1,2)").is_none());
+        assert_eq!(eval("2^3^2", |_| None), Some(512.));
+    }
     #[test]
     fn math() {
         assert_eq!(

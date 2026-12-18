@@ -4,6 +4,7 @@ mod audio;
 mod engine;
 mod expr;
 mod flat;
+mod frame;
 mod graphics;
 mod ini;
 mod library;

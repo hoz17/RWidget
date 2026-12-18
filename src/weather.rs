@@ -61,7 +61,7 @@ fn fetch(index: usize) -> Result<Observation, String> {
     let mut bytes = vec![];
     unsafe {
         let session = Handle::new(WinHttpOpen(
-            wide("RWidget/0.2").as_ptr(),
+            wide(concat!("RWidget/", env!("CARGO_PKG_VERSION"))).as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),

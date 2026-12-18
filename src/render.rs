@@ -389,7 +389,10 @@ struct Item {
     text: Option<Text>,
     image: String,
 }
+mod bars;
+
 pub struct Renderer {
+    bars: Option<bars::Layer>,
     pub surface: Canvas,
     fonts: Fonts,
     images: Images,
@@ -402,6 +405,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(cfg: &Config) -> Result<Self, String> {
         Ok(Self {
+            bars: None,
             surface: Canvas::new(1, 1)?,
             fonts: Fonts::load(cfg),
             images: HashMap::new(),
@@ -455,6 +459,13 @@ impl Renderer {
         } else {
             scale
         };
+        if let Some(bars) = &self.bars {
+            if self.factor == scale && bars.revision == e.revision {
+                bars.draw(e, &mut self.surface);
+                return Ok(());
+            }
+        }
+        self.bars = None;
         self.factor = scale;
         self.surface.clear(1.);
         let global = e.cfg.global();
@@ -646,6 +657,7 @@ impl Renderer {
         if w != self.surface.width || h != self.surface.height {
             self.surface = Canvas::new(w, h)?
         }
+        self.bars = bars::Layer::compile(e, &items, &global, scale);
         let c = &self.surface;
         c.clear(scale);
         let full = Area::new(0., 0., width, height);
@@ -669,10 +681,15 @@ impl Renderer {
                 let text = e.format(&item.s, tip);
                 self.tips.push((area, crate::wide(&text)))
             }
-            draw_meter(c, e, &item, &self.images, self.hover == item.s.name);
+            if self.bars.is_none() {
+                draw_meter(c, e, &item, &self.images, self.hover == item.s.name);
+            }
             if item.kind == "button" || item.s.values.keys().any(|k| k.ends_with("action")) {
                 self.hits.push((item.r, item.s))
             }
+        }
+        if let Some(bars) = &self.bars {
+            bars.draw(e, &mut self.surface);
         }
         Ok(())
     }
@@ -680,6 +697,109 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn spectrum_fixture() -> (Engine, std::path::PathBuf) {
+        let mut ini = String::from("[Rainmeter]\nUpdate=10\n[Variables]\nGain=0.45\n");
+        for i in 0..101 {
+            ini.push_str(&format!(
+                "[Raw{i}]\nMeasure=Calc\nFormula=(1+Sin(Counter*0.12+{i}*0.29))*#Gain#\n"
+            ));
+        }
+        for i in 0..101 {
+            ini.push_str(&format!(
+                "[Avg{i}]\nMeasure=Calc\nFormula=(Raw{}+Raw{i}+Raw{})/3+0.005\nAverageSize=5\n",
+                i.max(1) - 1,
+                (i + 1).min(100)
+            ));
+        }
+        for i in 0..75 {
+            ini.push_str(&format!("[Bar{i}]\nMeter=Bar\nMeasureName=Avg{i}\nBarColor=120,191,255,190\nX=6R\nW=6\nH=150\nBarOrientation=Vertical\n"));
+        }
+        let path = std::env::current_dir().unwrap().join(format!(
+            "target/bars-{}-{:?}.ini",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, ini).unwrap();
+        (Engine::open(&path, Default::default()).unwrap(), path)
+    }
+
+    #[test]
+    #[ignore = "Run with cargo test --release profile_frames -- --ignored --nocapture"]
+    fn profile_frames() {
+        use std::time::{Duration, Instant};
+        let _gdi = crate::graphics::GdiPlus::start().unwrap();
+        let (mut engine, path) = spectrum_fixture();
+        let mut renderer = Renderer::new(&engine.cfg).unwrap();
+        let (mut update, mut paint) = (Duration::ZERO, Duration::ZERO);
+        for i in 0..1050 {
+            let start = Instant::now();
+            assert!(engine.update());
+            let split = Instant::now();
+            renderer.paint(&engine, 1.).unwrap();
+            if i >= 50 {
+                update += split - start;
+                paint += split.elapsed();
+            }
+        }
+        assert_eq!(renderer.surface.width, 900);
+        eprintln!("75 bars, 1000 frames: update {update:?}, paint {paint:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn cached_bars_respect_alpha_zoom_actions_and_overlap() {
+        let _gdi = crate::graphics::GdiPlus::start().unwrap();
+        let (mut e, path) = spectrum_fixture();
+        let mut r = Renderer::new(&e.cfg).unwrap();
+        r.paint(&e, 1.).unwrap();
+        assert!(r.bars.is_some());
+        let initial = r.surface.pixels().to_vec();
+        assert_eq!(initial[149 * 900 + 7], 0xbe598ebe); // 120,191,255 at alpha 190
+        assert_eq!(initial[149 * 900 + 5], 0);
+        assert!(e.update());
+        r.paint(&e, 1.).unwrap();
+        assert_ne!(r.surface.pixels(), initial);
+        e.action(
+            "[!SetVariable Gain 0][!SetOption Bar0 BarColor 255,0,0,128][!SetOption Bar0 Flip 1]",
+        );
+        e.update();
+        assert_eq!(e.value("raw0").unwrap().raw, 0.);
+        r.paint(&e, 1.25).unwrap();
+        assert!(r.bars.is_some());
+        assert_eq!(r.surface.width, 1125);
+        assert_eq!(r.surface.pixels()[8], 0x80800000);
+        assert_eq!(r.surface.pixels()[7], 0x40400000);
+        e.action("[!SetOption Bar1 X 6]");
+        r.paint(&e, 1.).unwrap();
+        assert!(r.bars.is_none());
+        let ini = std::fs::read_to_string(&path)
+            .unwrap()
+            .replacen("H=150", "H=[Avg0]", 1);
+        std::fs::write(&path, ini).unwrap();
+        let dynamic = Engine::open(&path, Default::default()).unwrap();
+        let mut r = Renderer::new(&dynamic.cfg).unwrap();
+        r.paint(&dynamic, 1.).unwrap();
+        assert!(r.bars.is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unchanged_formatted_clock_skips_redraw() {
+        let path = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/clock-{}.ini", std::process::id()));
+        std::fs::write(&path,"[Clock]\nMeasure=Time\nTimeStamp=1000\nFormat=%M\n[Label]\nMeter=String\nMeasureName=Clock\n").unwrap();
+        let mut e = Engine::open(&path, Default::default()).unwrap();
+        assert!(!e.update());
+        e.action("!SetOption Clock TimeStamp 1180");
+        assert!(e.update());
+        assert!(!e.update());
+        let ini = std::fs::read_to_string(&path).unwrap() + "Text=[Clock:Timestamp]\n";
+        std::fs::write(&path, ini).unwrap();
+        let mut e = Engine::open(&path, Default::default()).unwrap();
+        assert!(e.update());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn formats() {
         assert_eq!(color("12,34,56,128", 0), 0x800c2238);

@@ -2,7 +2,15 @@
 
 Widget desktop cho Windows 10/11 x64, viết bằng Rust và Win32. Ứng dụng chạy độc lập, không cần cài Rainmeter. Giao diện quản lý bằng tiếng Việt.
 
-**RWidget 0.2** ưu tiên [Flat Blue Theme 1.2f của DD-921](https://visualskins.com/skin/flat-blue). Ứng dụng đọc trực tiếp tệp INI của skin, có hai bố cục dựng sẵn và hỗ trợ một phần cú pháp Rainmeter. Mã nguồn kèm ba skin mẫu do RWidget cung cấp. Hãy lấy gói Flat Blue từ tác giả nếu muốn dùng bộ này.
+**RWidget 0.3** ưu tiên [Flat Blue Theme 1.2f của DD-921](https://visualskins.com/skin/flat-blue). Ứng dụng đọc trực tiếp tệp INI của skin, có hai bố cục dựng sẵn và hỗ trợ một phần cú pháp Rainmeter. Mã nguồn kèm ba skin mẫu do RWidget cung cấp. Hãy lấy gói Flat Blue từ tác giả nếu muốn dùng bộ này.
+
+## Hiệu năng ở bản 0.3
+
+Các skin có `Update` từ 0 đến 16 ms dùng chung đồng hồ hẹn giờ của Windows với mục tiêu 60 lần cập nhật mỗi giây. Widget chậm hơn vẫn dùng bộ hẹn giờ riêng. Ẩn hoặc tạm dừng widget sẽ ngừng cập nhật widget đó. Nhịp thực tế phụ thuộc vào máy và tải hệ thống.
+
+RWidget tính trước các biểu thức Calc ổn định và lưu bố cục của các cột phổ thẳng đứng không chồng nhau. Khi tùy chọn thay đổi, ứng dụng tính lại bố cục. Các trường hợp phức tạp vẫn dùng GDI+. Đồng hồ chỉ có văn bản và ảnh có thể bỏ qua lượt vẽ nếu nội dung hiển thị vẫn giữ nguyên. Hai phụ thuộc trực tiếp vẫn là `windows` và `windows-sys`.
+
+Xem [cách đo và kết quả so sánh với Rainmeter](https://github.com/hoz17/RWidget/tree/main/benchmarks) trên Windows x64.
 
 ## Mở Flat Blue
 
@@ -86,6 +94,7 @@ Dùng Rust stable trên Windows x64. Đã thử với `stable-x86_64-pc-windows-
 ```powershell
 cargo build --locked --release
 cargo test --locked
+cargo test --release --locked profile_frames -- --ignored --nocapture
 cargo clippy --locked --all-targets -- -D warnings
 cargo run --release -- --preview Skins\Pulse\Pulse.ini pulse.png
 cargo run --release -- --preview Skins\Flow\Flow.ini flow.png 30

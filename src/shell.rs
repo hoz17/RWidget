@@ -41,7 +41,7 @@ thread_local! {
 pub fn next_event() -> Option<Event> {
     EVENTS.with_borrow_mut(|q| q.pop_front())
 }
-fn enqueue(event: Event) {
+pub(crate) fn enqueue(event: Event) {
     EVENTS.with_borrow_mut(|q| {
         if q.len() < 512 {
             q.push_back(event)
