@@ -1,0 +1,9 @@
+Mint=115,235,195
+Lilac=188,170,255
+Ice=142,191,255
+White=243,246,251
+Ash=161,173,191
+Panel=19,23,32,249
+Track=47,54,68
+Face=Segoe UI
+Bold=Segoe UI Semibold

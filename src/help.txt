@@ -1,0 +1,11 @@
+RWidget 0.2 · Rust + Win32
+
+Kéo widget để di chuyển. Nhấp phải để quản lý. Bấm vào vòng tròn ở khay hệ thống để hiện lại widget hoặc tắt xuyên chuột.
+
+Flat Blue
+• Menu Flat Blue có hai bố cục, thời tiết Hà Nội, màu sắc và tùy chỉnh phổ nhạc.
+• Loa dùng chuột trái để tăng, phải để giảm, giữa để bật/tắt tiếng. Giữ Shift khi bấm phải để mở menu.
+• Bấm lên số ở trang General rồi nhấn Enter để lưu hoặc Esc để hủy.
+• Dữ liệu thời tiết từ Open-Meteo. RWidget không tự thay hình nền.
+
+Kéo tệp .ini hoặc .rmskin lên widget để mở. RWidget hỗ trợ một phần cú pháp Rainmeter. Xem “Thông tin và tương thích” trên từng skin.
